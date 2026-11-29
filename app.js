@@ -505,6 +505,7 @@ const managedIdentity = window.CommandCueIdentity?.identity || null;
 let identitySettings = null;
 let identityError = null;
 let recoveryCallbackActive = false;
+let sessionRefreshSequence = 0;
 let authMode = "login";
 let selectedPlan = "pro";
 let billingInterval = "monthly";
@@ -1641,8 +1642,10 @@ function applyWorkspaceSourceState() {
 }
 
 async function refreshSession() {
+  const refreshId = ++sessionRefreshSequence;
   try {
     const data = await apiRequest("/api/me");
+    if (refreshId !== sessionRefreshSequence) return false;
     if (!data.user) throw new Error("No saved session.");
     currentUser = data.user;
     currentWorkspace = data.workspace || null;
@@ -1653,12 +1656,15 @@ async function refreshSession() {
     await refreshTrackedUrls();
     await refreshMetricsSummary();
     renderAll();
+    return true;
   } catch {
+    if (refreshId !== sessionRefreshSequence) return false;
     currentUser = null;
     currentWorkspace = null;
     metricsSummary = null;
     restoreDemoState();
     updateAccountUi();
+    return false;
   }
 }
 

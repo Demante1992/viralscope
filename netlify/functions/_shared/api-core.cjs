@@ -10,7 +10,7 @@ const root = path.resolve(__dirname, "../../..");
 const dataDir = isNetlifyFunction ? path.join("/tmp", "viralscope") : path.join(root, "data");
 const dbPath = path.join(dataDir, "db.json");
 const port = Number(process.env.PORT || 4173);
-const dbVersion = 5;
+const dbVersion = 6;
 const appUrl = process.env.APP_URL || process.env.URL || process.env.DEPLOY_URL || `http://localhost:${port}`;
 const blobStoreName = process.env.NETLIFY_BLOBS_STORE || "viralscope-data";
 const blobDbKey = process.env.NETLIFY_BLOBS_DB_KEY || "db.json";
@@ -269,11 +269,93 @@ async function saveDbToBlob() {
   }
 }
 
+const planRank = { free: 0, pro: 1, studio: 2 };
+
+function billingRank(billing = {}) {
+  const status = billing.checkoutStatus;
+  if (["active", "trialing"].includes(status)) return 4;
+  if (status === "complete") return 3;
+  if (status === "open") return 2;
+  return billing.checkoutSessionId ? 1 : 0;
+}
+
+function effectiveUserPlan(user) {
+  const paidStatus = ["active", "trialing", "complete"].includes(user.billing?.checkoutStatus);
+  const paidPlan = paidStatus && planEntitlements[user.billing?.requestedPlan] ? user.billing.requestedPlan : null;
+  return (planRank[paidPlan] || 0) > (planRank[user.plan] || 0) ? paidPlan : user.plan || "free";
+}
+
+function mergeIdentityUsers(db, identityUser) {
+  if (!identityUser?.id || !identityUser?.email) return null;
+  const email = String(identityUser.email).trim().toLowerCase();
+  const candidates = db.users.filter((item) => item.identityId === identityUser.id || String(item.email || "").trim().toLowerCase() === email);
+  if (!candidates.length) return null;
+
+  const canonical = [...candidates].sort((left, right) => {
+    const planDifference = (planRank[effectiveUserPlan(right)] || 0) - (planRank[effectiveUserPlan(left)] || 0);
+    if (planDifference) return planDifference;
+    const billingDifference = billingRank(right.billing) - billingRank(left.billing);
+    if (billingDifference) return billingDifference;
+    return Number(right.identityId === identityUser.id) - Number(left.identityId === identityUser.id);
+  })[0];
+  const duplicateIds = new Set(candidates.filter((item) => item !== canonical).map((item) => item.id));
+  const workspaceIds = new Set(candidates.map((item) => item.workspaceId).filter(Boolean));
+  const targetWorkspaceId = canonical.workspaceId || crypto.randomUUID();
+  const mergedPlan = candidates.reduce((best, item) => {
+    const plan = effectiveUserPlan(item);
+    return (planRank[plan] || 0) > (planRank[best] || 0) ? plan : best;
+  }, "free");
+  const changed = duplicateIds.size > 0
+    || canonical.identityId !== identityUser.id
+    || canonical.email !== email
+    || canonical.authProvider !== "netlify-identity"
+    || canonical.plan !== mergedPlan
+    || Boolean(canonical.passwordHash);
+  canonical.workspaceId = targetWorkspaceId;
+  canonical.identityId = identityUser.id;
+  canonical.email = email;
+  canonical.authProvider = "netlify-identity";
+  canonical.plan = mergedPlan;
+  const billingOwner = [...candidates].sort((left, right) => billingRank(right.billing) - billingRank(left.billing))[0];
+  canonical.billing = { ...(canonical.billing || {}), ...(billingOwner.billing || {}) };
+  canonical.connections = Array.from(new Set(candidates.flatMap((item) => item.connections || [])));
+  canonical.oauthTokens = candidates.reduce((tokens, item) => ({ ...tokens, ...(item.oauthTokens || {}) }), {});
+  canonical.createdAt = candidates.map((item) => item.createdAt).filter(Boolean).sort()[0] || new Date().toISOString();
+  delete canonical.passwordHash;
+
+  let targetWorkspace = db.workspaces.find((workspace) => workspace.id === targetWorkspaceId);
+  if (!targetWorkspace) {
+    targetWorkspace = defaultWorkspace(canonical);
+    db.workspaces.push(targetWorkspace);
+  }
+  const workspaces = db.workspaces.filter((workspace) => workspaceIds.has(workspace.id));
+  const trackedUrls = workspaces.flatMap((workspace) => workspace.trackedUrls || []);
+  targetWorkspace.ownerId = canonical.id;
+  targetWorkspace.trackedUrls = Array.from(new Map(trackedUrls.map((item) => [item.id || item.url, item])).values());
+  targetWorkspace.team = [{ userId: canonical.id, role: "owner", status: "active" }];
+  db.workspaces = db.workspaces.filter((workspace) => !workspaceIds.has(workspace.id) || workspace.id === targetWorkspaceId);
+
+  ["metricSnapshots", "urlEvents", "syncRuns", "aiRuns"].forEach((collection) => {
+    (db[collection] || []).forEach((item) => {
+      if (workspaceIds.has(item.workspaceId)) item.workspaceId = targetWorkspaceId;
+      if (duplicateIds.has(item.userId)) item.userId = canonical.id;
+    });
+  });
+  Object.values(db.oauthStates || {}).forEach((state) => {
+    if (duplicateIds.has(state.userId)) state.userId = canonical.id;
+  });
+  (db.auditLog || []).forEach((entry) => {
+    if (duplicateIds.has(entry.userId)) entry.userId = canonical.id;
+  });
+  db.users = db.users.filter((item) => !duplicateIds.has(item.id));
+  return { user: canonical, merged: duplicateIds.size, changed };
+}
+
 function getSession(db, identityUser) {
   if (!identityUser?.id || !identityUser?.email) return null;
   const email = String(identityUser.email).trim().toLowerCase();
-  let user = db.users.find((item) => item.identityId === identityUser.id);
-  if (!user) user = db.users.find((item) => String(item.email || "").trim().toLowerCase() === email);
+  const mergedIdentity = mergeIdentityUsers(db, identityUser);
+  let user = mergedIdentity?.user || null;
 
   if (!user) {
     user = {
@@ -294,7 +376,7 @@ function getSession(db, identityUser) {
     addAudit(db, user, "auth.identity_signup", { identityId: identityUser.id });
     writeDb(db);
   } else {
-    let changed = false;
+    let changed = Boolean(mergedIdentity?.changed);
     if (user.identityId !== identityUser.id) {
       user.identityId = identityUser.id;
       changed = true;
@@ -2550,6 +2632,7 @@ exports._test = {
   applyStripeCheckoutCompletion,
   buildOAuthAuthorizationUrl,
   checkoutBelongsToUser,
+  mergeIdentityUsers,
   normalizeOAuthScopes,
   tiktokProfileFields
 };

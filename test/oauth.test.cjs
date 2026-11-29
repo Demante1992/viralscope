@@ -5,9 +5,59 @@ const {
   applyStripeCheckoutCompletion,
   buildOAuthAuthorizationUrl,
   checkoutBelongsToUser,
+  mergeIdentityUsers,
   normalizeOAuthScopes,
   tiktokProfileFields
 } = require("../netlify/functions/_shared/api-core.cjs")._test;
+
+test("duplicate Identity accounts merge into the paid account", () => {
+  const freeUser = {
+    id: "free-user",
+    identityId: "identity-1",
+    email: "creator@example.com",
+    name: "Creator",
+    plan: "free",
+    workspaceId: "workspace-free",
+    connections: ["TikTok"],
+    oauthTokens: { tiktok: { tokenStatus: "connected" } },
+    createdAt: "2026-02-01T00:00:00.000Z"
+  };
+  const proUser = {
+    id: "pro-user",
+    email: "creator@example.com",
+    name: "Creator",
+    plan: "pro",
+    workspaceId: "workspace-pro",
+    connections: ["YouTube"],
+    oauthTokens: { youtube: { tokenStatus: "connected" } },
+    billing: { checkoutStatus: "complete", requestedPlan: "pro", checkoutSessionId: "cs_test_paid" },
+    createdAt: "2026-01-01T00:00:00.000Z"
+  };
+  const db = {
+    users: [freeUser, proUser],
+    workspaces: [
+      { id: "workspace-free", ownerId: "free-user", trackedUrls: [{ id: "url-1", url: "one" }] },
+      { id: "workspace-pro", ownerId: "pro-user", trackedUrls: [{ id: "url-2", url: "two" }] }
+    ],
+    metricSnapshots: [{ workspaceId: "workspace-free" }],
+    urlEvents: [],
+    syncRuns: [],
+    aiRuns: [],
+    oauthStates: { state: { userId: "free-user" } },
+    auditLog: []
+  };
+
+  const result = mergeIdentityUsers(db, { id: "identity-1", email: "creator@example.com" });
+  assert.equal(result.user.id, "pro-user");
+  assert.equal(result.user.plan, "pro");
+  assert.deepEqual(result.user.connections.sort(), ["TikTok", "YouTube"]);
+  assert.equal(Object.keys(result.user.oauthTokens).length, 2);
+  assert.equal(db.users.length, 1);
+  assert.equal(db.workspaces.length, 1);
+  assert.equal(db.workspaces[0].trackedUrls.length, 2);
+  assert.equal(db.metricSnapshots[0].workspaceId, "workspace-pro");
+  assert.equal(db.oauthStates.state.userId, "pro-user");
+});
 
 test("completed test checkout upgrades its matching account", () => {
   const user = {
