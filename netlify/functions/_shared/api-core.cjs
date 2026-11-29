@@ -1598,15 +1598,17 @@ function verifyStripeSignature(rawBody, signatureHeader) {
   return expectedBuffer.length === digestBuffer.length && crypto.timingSafeEqual(expectedBuffer, digestBuffer);
 }
 
-function applyStripeCheckoutCompletion(db, sessionObject) {
+function applyStripeCheckoutCompletion(db, sessionObject, preferredUser = null) {
   const userId = sessionObject.metadata?.userId || sessionObject.client_reference_id;
-  const plan = planEntitlements[sessionObject.metadata?.plan] ? sessionObject.metadata.plan : "pro";
-  const user = db.users.find((item) => item.id === userId);
+  const user = db.users.find((item) => item.id === userId)
+    || (preferredUser?.billing?.checkoutSessionId === sessionObject.id ? preferredUser : null);
   if (!user) return false;
+  const requestedPlan = sessionObject.metadata?.plan || user.billing?.requestedPlan;
+  const plan = planEntitlements[requestedPlan] ? requestedPlan : "pro";
   user.plan = plan;
   user.billing = {
     provider: "stripe",
-    mode: "live",
+    mode: sessionObject.livemode ? "live" : "test",
     checkoutStatus: "complete",
     customerId: sessionObject.customer || user.billing?.customerId || null,
     subscriptionId: sessionObject.subscription || user.billing?.subscriptionId || null,
@@ -1638,7 +1640,7 @@ function applyStripeSubscriptionUpdate(db, subscription) {
   user.billing = {
     ...(user.billing || {}),
     provider: "stripe",
-    mode: "live",
+    mode: subscription.livemode ? "live" : "test",
     checkoutStatus: subscription.status,
     customerId: subscription.customer || user.billing?.customerId || null,
     subscriptionId: subscription.id,
@@ -1648,6 +1650,32 @@ function applyStripeSubscriptionUpdate(db, subscription) {
     upgradedAt: user.billing?.upgradedAt || new Date().toISOString()
   };
   addAudit(db, user, "billing.subscription_updated", { subscriptionId: subscription.id, status: subscription.status, plan: user.plan });
+  return true;
+}
+
+function checkoutBelongsToUser(checkoutSession, user) {
+  if (!checkoutSession || !user) return false;
+  const ownerId = checkoutSession.metadata?.userId || checkoutSession.client_reference_id;
+  return ownerId === user.id || user.billing?.checkoutSessionId === checkoutSession.id;
+}
+
+async function reconcilePendingStripeCheckout(db, user) {
+  const checkoutSessionId = user?.billing?.checkoutSessionId;
+  const pending = user?.billing?.checkoutStatus === "open" || user?.billing?.mode === "checkout";
+  if (!checkoutSessionId || !pending || !envValue("STRIPE_SECRET_KEY")) return false;
+  const checkoutSession = await stripeGet(`/v1/checkout/sessions/${encodeURIComponent(checkoutSessionId)}`);
+  if (!checkoutBelongsToUser(checkoutSession, user)) return false;
+  if (checkoutSession.payment_status !== "paid" && checkoutSession.status !== "complete") return false;
+  applyStripeCheckoutCompletion(db, checkoutSession, user);
+  if (checkoutSession.subscription) {
+    try {
+      const subscription = await stripeGet(`/v1/subscriptions/${encodeURIComponent(checkoutSession.subscription)}`);
+      applyStripeSubscriptionUpdate(db, subscription);
+    } catch {
+      // Checkout completion is sufficient to unlock the plan; webhooks can fill subscription details later.
+    }
+  }
+  writeDb(db);
   return true;
 }
 
@@ -1701,6 +1729,13 @@ async function handleApi(req, res, url, authContext = {}) {
   }
 
   if (url.pathname === "/api/me") {
+    if (session) {
+      try {
+        await reconcilePendingStripeCheckout(db, session.user);
+      } catch (error) {
+        console.warn("Stripe checkout reconciliation failed.", error.message);
+      }
+    }
     const workspace = session ? db.workspaces.find((item) => item.id === session.user.workspaceId) : null;
     sendJson(res, 200, { user: session ? publicUser(session.user) : null, workspace: publicWorkspace(workspace) });
     return;
@@ -2126,14 +2161,14 @@ async function handleApi(req, res, url, authContext = {}) {
   }
 
   if (url.pathname === "/api/billing/confirm" && req.method === "POST") {
+    if (!session) {
+      sendJson(res, 401, { error: "Log in first." });
+      return;
+    }
     const body = await readBody(req);
     const checkoutSessionId = String(body.sessionId || "").trim();
     if (!checkoutSessionId) {
       sendJson(res, 400, { error: "Checkout session ID is required." });
-      return;
-    }
-    if (!session && !envValue("STRIPE_SECRET_KEY")) {
-      sendJson(res, 401, { error: "Log in first." });
       return;
     }
     if (!envValue("STRIPE_SECRET_KEY")) {
@@ -2142,8 +2177,12 @@ async function handleApi(req, res, url, authContext = {}) {
     }
     try {
       const checkoutSession = await stripeGet(`/v1/checkout/sessions/${encodeURIComponent(checkoutSessionId)}`);
+      if (!checkoutBelongsToUser(checkoutSession, session.user)) {
+        sendJson(res, 403, { error: "This checkout session belongs to a different account." });
+        return;
+      }
       if (checkoutSession.payment_status === "paid" || checkoutSession.status === "complete") {
-        applyStripeCheckoutCompletion(db, checkoutSession);
+        applyStripeCheckoutCompletion(db, checkoutSession, session.user);
         if (checkoutSession.subscription) {
           try {
             const subscription = await stripeGet(`/v1/subscriptions/${encodeURIComponent(checkoutSession.subscription)}`);
@@ -2154,8 +2193,7 @@ async function handleApi(req, res, url, authContext = {}) {
         }
         writeDb(db);
       }
-      const userId = session?.user?.id || checkoutSession.metadata?.userId || checkoutSession.client_reference_id;
-      const updatedUser = db.users.find((item) => item.id === userId) || session?.user;
+      const updatedUser = session.user;
       if (!updatedUser) {
         sendJson(res, 404, { error: "Checkout completed, but the matching CommandCue account was not found." });
         return;
@@ -2509,7 +2547,9 @@ exports.handler = async (request, _context = {}, authContext = {}) => {
 };
 
 exports._test = {
+  applyStripeCheckoutCompletion,
   buildOAuthAuthorizationUrl,
+  checkoutBelongsToUser,
   normalizeOAuthScopes,
   tiktokProfileFields
 };
