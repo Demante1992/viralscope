@@ -1,0 +1,3 @@
+node_modules/
+.netlify/
+assets/identity.js

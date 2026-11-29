@@ -735,15 +735,15 @@
           </div>
           <button class="icon-button" value="cancel" aria-label="Close">×</button>
         </div>
-        <label class="field auth-name-field">
+        <label class="field auth-name-field" id="authNameField">
           <span>Name</span>
           <input id="authName" type="text" placeholder="Creator name" />
         </label>
-        <label class="field">
+        <label class="field" id="authEmailField">
           <span>Email</span>
           <input id="authEmail" type="email" placeholder="creator@example.com" />
         </label>
-        <label class="field">
+        <label class="field" id="authPasswordField">
           <span>Password</span>
           <input id="authPassword" type="password" placeholder="At least 8 characters" />
         </label>
@@ -961,6 +961,7 @@
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+    <script src="assets/identity.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

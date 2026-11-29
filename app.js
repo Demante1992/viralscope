@@ -500,8 +500,11 @@ let currentUser = null;
 let currentWorkspace = null;
 let metricsSummary = null;
 let latestAiRun = null;
-let sessionToken = window.localStorage.getItem("viralscopeSessionToken") || "";
 const sessionSnapshotKey = "viralscopeSessionSnapshot";
+const managedIdentity = window.CommandCueIdentity?.identity || null;
+let identitySettings = null;
+let identityError = null;
+let recoveryCallbackActive = false;
 let authMode = "login";
 let selectedPlan = "pro";
 let billingInterval = "monthly";
@@ -911,7 +914,6 @@ function internalSearchItems() {
 
 async function apiRequest(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
-  if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
   const response = await fetch(`${API_BASE}${path}`, {
     credentials: "include",
     headers,
@@ -920,8 +922,8 @@ async function apiRequest(path, options = {}) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     if (response.status === 401) {
-      sessionToken = "";
-      window.localStorage.removeItem("viralscopeSessionToken");
+      currentUser = null;
+      currentWorkspace = null;
     }
     const error = new Error(data.error || "Request failed.");
     error.status = response.status;
@@ -932,48 +934,24 @@ async function apiRequest(path, options = {}) {
 }
 
 function saveSessionSnapshot() {
-  if (!currentUser) return;
-  const snapshot = {
-    user: currentUser,
-    workspace: currentWorkspace,
-    savedAt: new Date().toISOString()
-  };
-  window.localStorage.setItem(sessionSnapshotKey, JSON.stringify(snapshot));
-}
-
-function loadSessionSnapshot() {
-  try {
-    const snapshot = JSON.parse(window.localStorage.getItem(sessionSnapshotKey) || "null");
-    if (!snapshot?.user) return null;
-    return snapshot;
-  } catch {
-    return null;
-  }
+  window.localStorage.removeItem(sessionSnapshotKey);
 }
 
 function hydrateSessionSnapshot() {
-  const snapshot = loadSessionSnapshot();
-  if (!snapshot) return false;
-  currentUser = snapshot.user;
-  currentWorkspace = snapshot.workspace || null;
-  urls = (currentWorkspace?.trackedUrls || []).map((item) => ({ ...item, clicks: item.clicks || "0", change: "Tracking" }));
-  metricsSummary = null;
-  applyWorkspaceSourceState();
-  updateAccountUi();
-  return true;
+  window.localStorage.removeItem(sessionSnapshotKey);
+  window.localStorage.removeItem("viralscopeSessionToken");
+  return false;
 }
 
 async function logoutAccount() {
   try {
-    await apiRequest("/api/auth/logout", { method: "POST", body: JSON.stringify({}) });
+    if (managedIdentity) await managedIdentity.logout();
   } catch {
-    // Local sign-out should still complete if the server session already expired.
+    // Local sign-out should still clear the CommandCue workspace.
   }
-  sessionToken = "";
   currentUser = null;
   currentWorkspace = null;
   metricsSummary = null;
-  window.localStorage.removeItem("viralscopeSessionToken");
   window.localStorage.removeItem(sessionSnapshotKey);
   $("#settingsDialog")?.close();
   restoreDemoState();
@@ -1676,10 +1654,6 @@ async function refreshSession() {
     await refreshMetricsSummary();
     renderAll();
   } catch {
-    if (hydrateSessionSnapshot()) {
-      renderAll();
-      return;
-    }
     currentUser = null;
     currentWorkspace = null;
     metricsSummary = null;
@@ -1689,30 +1663,12 @@ async function refreshSession() {
 }
 
 async function ensureCurrentSession({ showLogin = true, message = "Log in to continue.", forceRefresh = false } = {}) {
-  if (currentUser && sessionToken && !forceRefresh) return true;
-  if (sessionToken) {
-    await refreshSession();
-    if (currentUser && sessionToken) return true;
-  }
-  const rememberedEmail = window.localStorage.getItem("viralscopeLastEmail") || loadSessionSnapshot()?.user?.email || "";
-  if (rememberedEmail) {
-    try {
-      const data = await apiRequest("/api/auth/resume", {
-        method: "POST",
-        body: JSON.stringify({ email: rememberedEmail })
-      });
-      if (data.sessionToken) {
-        sessionToken = data.sessionToken;
-        window.localStorage.setItem("viralscopeSessionToken", sessionToken);
-      }
-      currentUser = data.user;
-      currentWorkspace = data.workspace || currentWorkspace;
-      saveSessionSnapshot();
-      updateAccountUi();
-      return true;
-    } catch {
-      sessionToken = "";
-      window.localStorage.removeItem("viralscopeSessionToken");
+  if (currentUser && !forceRefresh) return true;
+  if (managedIdentity) {
+    const identityUser = await managedIdentity.getUser();
+    if (identityUser) {
+      await refreshSession();
+      if (currentUser) return true;
     }
   }
   if (showLogin) {
@@ -1918,20 +1874,46 @@ function compactDisplayNumber(value) {
 
 function openAuthDialog(mode = "login") {
   authMode = mode;
-  $("#authTitle").textContent = mode === "signup" ? "Create account" : mode === "recover" ? "Recover account" : "Log in";
+  const isReset = mode === "reset";
+  $("#authTitle").textContent = mode === "signup" ? "Create account" : mode === "recover" ? "Reset password" : isReset ? "Choose a new password" : "Log in";
   $("#authHelper").textContent = mode === "signup"
-    ? "Create or restore the server-side prototype account for this email."
+    ? "Create a managed CommandCue account. You may need to confirm your email."
     : mode === "recover"
-      ? "Set a new password for an account that still exists in the server store."
-      : "Use your creator workspace email and password.";
-  $("#toggleAuthMode").textContent = mode === "signup" || mode === "recover" ? "Back to log in" : "Create account";
-  document.querySelector(".auth-name-field").classList.toggle("is-hidden", mode !== "signup");
-  $("#recoverAuthMode").classList.toggle("is-hidden", mode === "recover");
-  $("#authPassword").placeholder = mode === "recover" ? "New password, at least 8 characters" : "At least 8 characters";
+      ? "Enter your email and Netlify Identity will send a secure recovery link."
+      : isReset
+        ? "Your recovery link is verified. Set a password with at least 8 characters."
+        : "Use your managed CommandCue account credentials.";
+  $("#toggleAuthMode").textContent = mode === "login" ? "Create account" : "Back to log in";
+  $("#toggleAuthMode").classList.toggle("is-hidden", isReset);
+  $("#authNameField").classList.toggle("is-hidden", mode !== "signup");
+  $("#authEmailField").classList.toggle("is-hidden", isReset);
+  $("#authPasswordField").classList.toggle("is-hidden", mode === "recover");
+  $("#recoverAuthMode").classList.toggle("is-hidden", mode === "recover" || isReset);
+  $("#submitAuth").textContent = mode === "recover" ? "Send reset link" : isReset ? "Save password" : mode === "signup" ? "Create account" : "Log in";
+  $("#authPassword").placeholder = isReset ? "New password, at least 8 characters" : "At least 8 characters";
   const rememberedEmail = window.localStorage.getItem("viralscopeLastEmail") || "";
   if (rememberedEmail && !$("#authEmail").value.trim()) $("#authEmail").value = rememberedEmail;
   const dialog = $("#authDialog");
   if (typeof dialog.showModal === "function") dialog.showModal();
+}
+
+async function initializeManagedIdentity() {
+  hydrateSessionSnapshot();
+  if (!window.CommandCueIdentity?.initialize || !managedIdentity) {
+    identityError = new Error("Managed authentication did not load.");
+    return;
+  }
+  try {
+    const result = await window.CommandCueIdentity.initialize();
+    identitySettings = result.settings;
+    recoveryCallbackActive = result.callback?.type === "recovery";
+    if (result.callback?.type === "invite") {
+      identityError = new Error("Team invitations are not enabled yet.");
+    }
+    if (recoveryCallbackActive) openAuthDialog("reset");
+  } catch (error) {
+    identityError = error;
+  }
 }
 
 function planPrice(plan) {
@@ -3575,66 +3557,52 @@ function connectOAuthDemoFallback() {
   showToast("Website tracking uses a URL, pixel, or server event instead of OAuth.");
 }
 
-async function applyAuthResult(data, message) {
-  if (data.sessionToken) {
-    sessionToken = data.sessionToken;
-    window.localStorage.setItem("viralscopeSessionToken", sessionToken);
-  }
-  if (data.user?.email) window.localStorage.setItem("viralscopeLastEmail", data.user.email);
-  currentUser = data.user;
-  currentWorkspace = data.workspace || currentWorkspace;
-  urls = (currentWorkspace?.trackedUrls || []).map((item) => ({ ...item, clicks: item.clicks || "0", change: "Tracking" }));
-  metricsSummary = null;
-  applyWorkspaceSourceState();
-  updateAccountUi();
-  saveSessionSnapshot();
-  await refreshMetricsSummary();
-  renderAll();
-  $("#authDialog").close();
-  showToast(message);
-}
-
 async function submitAuth(event) {
   event.preventDefault();
+  if (!managedIdentity || identityError) {
+    showToast("Managed login is not enabled yet. Enable Identity in Netlify, then redeploy.");
+    return;
+  }
   const payload = {
     name: $("#authName").value.trim(),
     email: $("#authEmail").value.trim(),
     password: $("#authPassword").value
   };
   if (payload.email) window.localStorage.setItem("viralscopeLastEmail", payload.email);
-  const endpoint = authMode === "signup" ? "/api/auth/signup" : authMode === "recover" ? "/api/auth/recover" : "/api/auth/login";
   try {
-    const data = await apiRequest(endpoint, {
-      method: "POST",
-      body: JSON.stringify(payload)
-    });
-    await applyAuthResult(data, data.accountRecovered ? "Existing workspace restored. This password is now active." : authMode === "signup" ? "Free account created." : "Logged in.");
-  } catch (error) {
-    if (authMode === "signup" && error.status === 409) {
-      try {
-        const data = await apiRequest("/api/auth/login", {
-          method: "POST",
-          body: JSON.stringify(payload)
-        });
-        await applyAuthResult(data, "Account already existed, so you were logged in.");
-        return;
-      } catch {
-        openAuthDialog("login");
-        showToast("That email already exists. Log in with your password.");
-        return;
-      }
-    }
-    if (authMode === "login" && (error.status === 401 || error.status === 404)) {
-      openAuthDialog(error.status === 401 ? "recover" : "signup");
-      if (error.status === 404) {
-        $("#authHelper").textContent = "The saved browser session existed, but this deployed prototype server does not currently have that account. Create it again with this email to rebuild the server account.";
-      }
-      showToast(error.status === 401
-        ? "Password mismatch. Use Recover account to set a new password."
-        : "Server account not found. Create it again with this email to continue.");
+    if (authMode === "recover") {
+      await managedIdentity.requestPasswordRecovery(payload.email);
+      $("#authDialog").close();
+      showToast("Password reset link sent. Check your email.");
       return;
     }
-    showToast(error.message);
+    if (authMode === "reset") {
+      if (!recoveryCallbackActive) throw new Error("Open the recovery link from your email first.");
+      if (payload.password.length < 8) throw new Error("Use at least 8 characters for the new password.");
+      await managedIdentity.updateUser({ password: payload.password });
+      recoveryCallbackActive = false;
+      await refreshSession();
+      $("#authDialog").close();
+      showToast("Password updated. Your managed session is active.");
+      return;
+    }
+    if (authMode === "signup") {
+      const identityUser = await managedIdentity.signup(payload.email, payload.password, { full_name: payload.name || "Creator" });
+      const activeUser = await managedIdentity.getUser();
+      if (!activeUser) {
+        $("#authDialog").close();
+        showToast(identitySettings?.autoconfirm ? "Account created. Log in to continue." : "Account created. Check your email to confirm it, then log in.");
+        return;
+      }
+      if (identityUser?.email) window.localStorage.setItem("viralscopeLastEmail", identityUser.email);
+    } else {
+      await managedIdentity.login(payload.email, payload.password);
+    }
+    await refreshSession();
+    $("#authDialog").close();
+    showToast(authMode === "signup" ? "Managed account created." : "Logged in securely.");
+  } catch (error) {
+    showToast(error.message || "Managed authentication failed.");
   }
 }
 
@@ -3936,10 +3904,6 @@ function handleBillingReturn() {
         body: JSON.stringify({ sessionId })
       })
         .then((data) => {
-          if (data.sessionToken) {
-            sessionToken = data.sessionToken;
-            window.localStorage.setItem("viralscopeSessionToken", sessionToken);
-          }
           if (data.user) currentUser = data.user;
           if (data.workspace) currentWorkspace = data.workspace;
           updateAccountUi();
@@ -3975,7 +3939,19 @@ function handleBillingReturn() {
 
 document.addEventListener("DOMContentLoaded", async () => {
   renderNavIcons();
-  hydrateSessionSnapshot();
+  await initializeManagedIdentity();
+  managedIdentity?.onAuthChange((event, identityUser) => {
+    if (event === "logout" || !identityUser) {
+      currentUser = null;
+      currentWorkspace = null;
+      metricsSummary = null;
+      restoreDemoState();
+      updateAccountUi();
+      renderAll();
+      return;
+    }
+    refreshSession();
+  });
   renderAll();
   await refreshSession();
   await refreshLaunchReadiness();

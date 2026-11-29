@@ -3089,6 +3089,10 @@ select {
   display: none;
 }
 
+.modal .is-hidden {
+  display: none;
+}
+
 .upgrade-panel {
   display: grid;
   gap: 10px;

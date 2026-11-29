@@ -10,7 +10,6 @@ const root = path.resolve(__dirname, "../../..");
 const dataDir = isNetlifyFunction ? path.join("/tmp", "viralscope") : path.join(root, "data");
 const dbPath = path.join(dataDir, "db.json");
 const port = Number(process.env.PORT || 4173);
-const sessionTtlMs = 1000 * 60 * 60 * 24 * 14;
 const dbVersion = 5;
 const appUrl = process.env.APP_URL || process.env.URL || process.env.DEPLOY_URL || `http://localhost:${port}`;
 const blobStoreName = process.env.NETLIFY_BLOBS_STORE || "viralscope-data";
@@ -251,26 +250,59 @@ async function saveDbToBlob() {
   }
 }
 
-function parseCookies(req) {
-  return Object.fromEntries((req.headers.cookie || "").split(";").filter(Boolean).map((part) => {
-    const [key, ...value] = part.trim().split("=");
-    return [key, decodeURIComponent(value.join("="))];
-  }));
-}
+function getSession(db, identityUser) {
+  if (!identityUser?.id || !identityUser?.email) return null;
+  const email = String(identityUser.email).trim().toLowerCase();
+  let user = db.users.find((item) => item.identityId === identityUser.id);
+  if (!user) user = db.users.find((item) => String(item.email || "").trim().toLowerCase() === email);
 
-function getSession(req, db) {
-  const authHeader = String(req.headers.authorization || "");
-  const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
-  const sid = parseCookies(req).vs_session || bearer;
-  if (!sid || !db.sessions[sid]) return null;
-  const session = db.sessions[sid];
-  if (session.expiresAt < Date.now()) {
-    delete db.sessions[sid];
+  if (!user) {
+    user = {
+      id: crypto.randomUUID(),
+      identityId: identityUser.id,
+      name: identityUser.name || identityUser.userMetadata?.full_name || email.split("@")[0] || "Creator",
+      email,
+      plan: "free",
+      role: "owner",
+      workspaceId: crypto.randomUUID(),
+      connections: [],
+      oauthTokens: {},
+      authProvider: "netlify-identity",
+      createdAt: new Date().toISOString()
+    };
+    db.users.push(user);
+    db.workspaces.push(defaultWorkspace(user));
+    addAudit(db, user, "auth.identity_signup", { identityId: identityUser.id });
     writeDb(db);
-    return null;
+  } else {
+    let changed = false;
+    if (user.identityId !== identityUser.id) {
+      user.identityId = identityUser.id;
+      changed = true;
+    }
+    if (user.email !== email) {
+      user.email = email;
+      changed = true;
+    }
+    if (user.passwordHash) {
+      delete user.passwordHash;
+      changed = true;
+    }
+    if (user.authProvider !== "netlify-identity") {
+      user.authProvider = "netlify-identity";
+      changed = true;
+    }
+    if (!db.workspaces.some((workspace) => workspace.id === user.workspaceId)) {
+      db.workspaces.push(defaultWorkspace(user));
+      changed = true;
+    }
+    if (changed) {
+      addAudit(db, user, "auth.identity_migrated", { identityId: identityUser.id });
+      writeDb(db);
+    }
   }
-  const user = db.users.find((item) => item.id === session.userId);
-  return user ? { sid, user } : null;
+
+  return { sid: null, user, managed: true };
 }
 
 function sendJson(res, status, body, extraHeaders = {}) {
@@ -316,17 +348,6 @@ function readRawBody(req) {
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
-}
-
-function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
-  const hash = crypto.scryptSync(password, salt, 64).toString("hex");
-  return `${salt}:${hash}`;
-}
-
-function verifyPassword(password, stored) {
-  const [salt, hash] = stored.split(":");
-  const candidate = crypto.scryptSync(password, salt, 64);
-  return crypto.timingSafeEqual(Buffer.from(hash, "hex"), candidate);
 }
 
 function publicUser(user) {
@@ -554,15 +575,6 @@ function decryptValue(payload) {
   decipher.setAuthTag(Buffer.from(payload.tag, "base64"));
   const decrypted = Buffer.concat([decipher.update(Buffer.from(payload.value, "base64")), decipher.final()]);
   return decrypted.toString("utf8");
-}
-
-function createSession(res, db, user) {
-  const sid = crypto.randomBytes(24).toString("hex");
-  db.sessions[sid] = { userId: user.id, expiresAt: Date.now() + sessionTtlMs };
-  writeDb(db);
-  const secure = appUrl.startsWith("https://") ? "; Secure" : "";
-  res.setHeader("Set-Cookie", `vs_session=${encodeURIComponent(sid)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${Math.floor(sessionTtlMs / 1000)}${secure}`);
-  return sid;
 }
 
 function providerSlug(value) {
@@ -1608,7 +1620,7 @@ function applyStripeSubscriptionUpdate(db, subscription) {
   return true;
 }
 
-async function handleApi(req, res, url) {
+async function handleApi(req, res, url, authContext = {}) {
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
       "Access-Control-Allow-Origin": process.env.CORS_ORIGIN || appUrl,
@@ -1621,7 +1633,7 @@ async function handleApi(req, res, url) {
   }
 
   const db = readDb();
-  const session = getSession(req, db);
+  const session = getSession(db, authContext.identityUser);
 
   if (url.pathname === "/api/stripe/webhook" && req.method === "POST") {
     const rawBody = await readRawBody(req);
@@ -1719,124 +1731,8 @@ async function handleApi(req, res, url) {
     return;
   }
 
-  if (url.pathname === "/api/auth/signup" && req.method === "POST") {
-    const body = await readBody(req);
-    const email = String(body.email || "").trim().toLowerCase();
-    const password = String(body.password || "");
-    const name = String(body.name || "Creator").trim() || "Creator";
-    if (!email.includes("@") || password.length < 8) {
-      sendJson(res, 400, { error: "Use a valid email and a password with at least 8 characters." });
-      return;
-    }
-    const existingUser = db.users.find((user) => user.email === email);
-    if (existingUser) {
-      if (!verifyPassword(password, existingUser.passwordHash)) {
-        existingUser.passwordHash = hashPassword(password);
-        existingUser.name = name || existingUser.name;
-        existingUser.recoveredAt = new Date().toISOString();
-      }
-      let workspace = db.workspaces.find((item) => item.id === existingUser.workspaceId);
-      if (!workspace) {
-        workspace = defaultWorkspace(existingUser);
-        db.workspaces.push(workspace);
-      }
-      addAudit(db, existingUser, "auth.signup_existing_recovered", { email, passwordReset: true });
-      const sessionToken = createSession(res, db, existingUser);
-      sendJson(res, 200, { user: publicUser(existingUser), workspace: publicWorkspace(workspace), sessionToken, accountRecovered: true, passwordUpdated: true });
-      return;
-    }
-    const user = {
-      id: crypto.randomUUID(),
-      name,
-      email,
-      passwordHash: hashPassword(password),
-      plan: "free",
-      role: "owner",
-      workspaceId: crypto.randomUUID(),
-      connections: [],
-      createdAt: new Date().toISOString()
-    };
-    const workspace = defaultWorkspace(user);
-    db.users.push(user);
-    db.workspaces.push(workspace);
-    addAudit(db, user, "auth.signup", { email });
-    const sessionToken = createSession(res, db, user);
-    sendJson(res, 201, { user: publicUser(user), workspace: publicWorkspace(workspace), sessionToken });
-    return;
-  }
-
-  if (url.pathname === "/api/auth/login" && req.method === "POST") {
-    const body = await readBody(req);
-    const email = String(body.email || "").trim().toLowerCase();
-    const user = db.users.find((item) => item.email === email);
-    if (!user) {
-      sendJson(res, 404, { error: "No account exists for that email yet. Use Create account to start one." });
-      return;
-    }
-    if (!verifyPassword(String(body.password || ""), user.passwordHash)) {
-      sendJson(res, 401, { error: "Password did not match. Use Create account with this same email to recover the existing workspace and set a new password." });
-      return;
-    }
-    let workspace = db.workspaces.find((item) => item.id === user.workspaceId);
-    if (!workspace) {
-      workspace = defaultWorkspace(user);
-      db.workspaces.push(workspace);
-    }
-    addAudit(db, user, "auth.login", { email });
-    const sessionToken = createSession(res, db, user);
-    sendJson(res, 200, { user: publicUser(user), workspace: publicWorkspace(workspace), sessionToken });
-    return;
-  }
-
-  if (url.pathname === "/api/auth/recover" && req.method === "POST") {
-    const body = await readBody(req);
-    const email = String(body.email || "").trim().toLowerCase();
-    const password = String(body.password || "");
-    const user = db.users.find((item) => item.email === email);
-    if (!email.includes("@") || password.length < 8) {
-      sendJson(res, 400, { error: "Use your email and a new password with at least 8 characters." });
-      return;
-    }
-    if (!user) {
-      sendJson(res, 404, { error: "No account exists for that email yet. Create account first." });
-      return;
-    }
-    user.passwordHash = hashPassword(password);
-    user.recoveredAt = new Date().toISOString();
-    let workspace = db.workspaces.find((item) => item.id === user.workspaceId);
-    if (!workspace) {
-      workspace = defaultWorkspace(user);
-      db.workspaces.push(workspace);
-    }
-    addAudit(db, user, "auth.password_recovered", { email });
-    const sessionToken = createSession(res, db, user);
-    sendJson(res, 200, { user: publicUser(user), workspace: publicWorkspace(workspace), sessionToken, accountRecovered: true, passwordUpdated: true });
-    return;
-  }
-
-  if (url.pathname === "/api/auth/resume" && req.method === "POST") {
-    const body = await readBody(req);
-    const email = String(body.email || "").trim().toLowerCase();
-    const user = db.users.find((item) => item.email === email);
-    if (!user) {
-      sendJson(res, 404, { error: "No saved account exists for that email." });
-      return;
-    }
-    let workspace = db.workspaces.find((item) => item.id === user.workspaceId);
-    if (!workspace) {
-      workspace = defaultWorkspace(user);
-      db.workspaces.push(workspace);
-    }
-    addAudit(db, user, "auth.prototype_resume", { email });
-    const sessionToken = createSession(res, db, user);
-    sendJson(res, 200, { user: publicUser(user), workspace: publicWorkspace(workspace), sessionToken, resumed: true });
-    return;
-  }
-
-  if (url.pathname === "/api/auth/logout" && req.method === "POST") {
-    if (session) delete db.sessions[session.sid];
-    writeDb(db);
-    sendJson(res, 200, { ok: true }, { "Set-Cookie": "vs_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0" });
+  if (/^\/api\/auth\/(signup|login|recover|resume|logout)$/.test(url.pathname)) {
+    sendJson(res, 410, { error: "This legacy authentication endpoint has been retired. Use CommandCue managed sign-in." });
     return;
   }
 
@@ -2234,8 +2130,7 @@ async function handleApi(req, res, url) {
         return;
       }
       const workspace = db.workspaces.find((item) => item.id === updatedUser.workspaceId);
-      const sessionToken = session ? session.sid : createSession(res, db, updatedUser);
-      sendJson(res, 200, { user: publicUser(updatedUser), workspace: publicWorkspace(workspace), sessionToken, mode: "stripe", checkoutStatus: checkoutSession.status });
+      sendJson(res, 200, { user: publicUser(updatedUser), workspace: publicWorkspace(workspace), mode: "stripe", checkoutStatus: checkoutSession.status });
       return;
     } catch (error) {
       sendJson(res, 502, { error: error.message });
@@ -2269,7 +2164,7 @@ async function handleApi(req, res, url) {
     const aiReady = Boolean(process.env.OPENAI_API_KEY);
     const checks = [
       { area: "Product prototype", score: 94, status: "Ready", detail: "Core UI, tabs, charts, Pro gating, onboarding, launch center, alerts, reports, and AI surfaces are demo-ready." },
-      { area: "Authentication", score: 82, status: "Prototype", detail: "Local sessions and profile persistence exist. Production still needs email verification, password reset, and managed auth hosting." },
+      { area: "Authentication", score: 92, status: "Managed auth ready", detail: "Netlify Identity now owns login, email confirmation, password recovery, session refresh, and cross-tab sign-out. Enable Identity in the Netlify dashboard to activate it." },
       { area: "Stripe billing", score: stripeReady ? 78 : 64, status: stripeReady ? "Credentials present" : "Next build", detail: stripeReady ? "Stripe environment keys are present. Checkout sessions and webhooks still need final production testing." : "Paywall journey is designed. Production needs Stripe products, checkout sessions, webhooks, and customer portal." },
       { area: "OAuth providers", score: providerStatus.filter((item) => item.configured).length ? 74 : 56, status: "Provider setup", detail: `${providerStatus.filter((item) => item.configured).length}/${providerStatus.length} providers have credentials configured. YouTube and Meta now support real token exchange, encrypted storage, profile fetches, recent content, and metric snapshots.` },
       { area: "Data platform", score: databaseMode === "local-json" ? 58 : 82, status: databaseMode === "local-json" ? "Local only" : "Production database", detail: databaseMode === "local-json" ? "Prototype data persists locally. Launch needs a hosted database, backups, migrations, and event tables." : "External database mode is configured." },
@@ -2560,14 +2455,14 @@ function createNodeResponse() {
   };
 }
 
-exports.handler = async (request) => {
+exports.handler = async (request, _context = {}, authContext = {}) => {
   dbDirty = false;
   await loadDbFromBlob();
   const req = await requestToNodeRequest(request);
   const { res, toResponse } = createNodeResponse();
   const url = new URL(request.url);
   try {
-    await handleApi(req, res, url);
+    await handleApi(req, res, url, authContext);
     const response = await toResponse();
     await saveDbToBlob();
     return response;
