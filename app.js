@@ -1664,6 +1664,15 @@ async function refreshSession() {
 
 async function ensureCurrentSession({ showLogin = true, message = "Log in to continue.", forceRefresh = false } = {}) {
   if (currentUser && !forceRefresh) return true;
+  if (forceRefresh) {
+    await refreshSession();
+    if (currentUser) return true;
+    try {
+      await managedIdentity?.refreshSession?.();
+    } catch {
+      // The login dialog below is the recovery path when Identity cannot refresh.
+    }
+  }
   if (managedIdentity) {
     const identityUser = await managedIdentity.getUser();
     if (identityUser) {
@@ -3459,7 +3468,7 @@ async function saveConnection(event) {
 
 async function connectOAuth(event) {
   event.preventDefault();
-  if (!(await ensureCurrentSession({ showLogin: false, forceRefresh: true }))) {
+  if (!(await ensureCurrentSession({ showLogin: false }))) {
     $("#connectDialog").close();
     openAuthDialog("login");
     showToast("Log in to connect accounts.");
@@ -3896,6 +3905,7 @@ function handleBillingReturn() {
   const billing = params.get("billing");
   const oauth = params.get("oauth");
   const provider = params.get("provider");
+  const oauthReason = params.get("reason");
   if (checkout === "success") {
     showToast("Checkout completed. Confirming your plan with Stripe.");
     if (sessionId) {
@@ -3930,7 +3940,13 @@ function handleBillingReturn() {
     refreshSession().then(renderAll);
   }
   if (oauth === "failed") {
-    showToast(`${provider || "Platform"} OAuth failed. Check credentials, scopes, and app review status.`);
+    const failureMessages = {
+      denied: `${provider || "Platform"} authorization was cancelled or denied.`,
+      expired: `${provider || "Platform"} authorization took too long. Please connect again.`,
+      invalid_callback: `${provider || "Platform"} returned an invalid authorization response.`,
+      exchange: `${provider || "Platform"} connected at the provider, but the token exchange failed. Check app approval and redirect settings.`
+    };
+    showToast(failureMessages[oauthReason] || `${provider || "Platform"} OAuth failed. Check credentials, scopes, and app review status.`);
   }
   if (checkout || billing || oauth) {
     window.history.replaceState({}, document.title, window.location.pathname);

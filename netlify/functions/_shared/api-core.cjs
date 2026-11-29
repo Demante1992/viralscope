@@ -122,6 +122,25 @@ function providerRedirectUri(slug) {
   return `${appUrl}/api/oauth/callback/${slug}`;
 }
 
+function normalizeOAuthScopes(value, fallback = []) {
+  const values = Array.isArray(value) ? value : String(value || "").split(/[\s,]+/);
+  const scopes = values.map((item) => String(item).trim()).filter(Boolean);
+  return scopes.length ? Array.from(new Set(scopes)) : [...fallback];
+}
+
+function buildOAuthAuthorizationUrl({ provider, slug, clientId, redirectUri, state }) {
+  const authUrl = new URL(provider.authUrl);
+  authUrl.searchParams.set(slug === "tiktok" ? "client_key" : "client_id", clientId);
+  authUrl.searchParams.set("redirect_uri", redirectUri);
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("scope", provider.scopes.join(provider.scopeSeparator || " "));
+  authUrl.searchParams.set("state", state);
+  Object.entries(provider.authParams || {}).forEach(([key, value]) => {
+    authUrl.searchParams.set(key, value);
+  });
+  return authUrl.toString();
+}
+
 function ensureDb() {
   fs.mkdirSync(dataDir, { recursive: true });
   if (!fs.existsSync(dbPath)) {
@@ -1116,9 +1135,21 @@ async function buildFacebookProviderProfile(accessToken) {
   };
 }
 
-async function fetchTikTokProfile(accessToken) {
+function tiktokProfileFields(scopes = []) {
+  const granted = new Set(normalizeOAuthScopes(scopes));
+  const fields = ["open_id", "union_id", "avatar_url", "display_name"];
+  if (granted.has("user.info.profile")) {
+    fields.push("bio_description", "profile_deep_link", "is_verified");
+  }
+  if (granted.has("user.info.stats")) {
+    fields.push("follower_count", "following_count", "likes_count", "video_count");
+  }
+  return fields;
+}
+
+async function fetchTikTokProfile(accessToken, scopes = []) {
   const data = await httpsJson(tiktokUrl("/user/info/", {
-    fields: "open_id,union_id,avatar_url,display_name,bio_description,profile_deep_link,is_verified,follower_count,following_count,likes_count,video_count"
+    fields: tiktokProfileFields(scopes).join(",")
   }), {
     headers: { Authorization: `Bearer ${accessToken}` }
   });
@@ -1158,8 +1189,8 @@ async function fetchTikTokVideos(accessToken) {
   }));
 }
 
-async function buildTikTokProviderProfile(accessToken) {
-  const profile = await fetchTikTokProfile(accessToken);
+async function buildTikTokProviderProfile(accessToken, scopes = []) {
+  const profile = await fetchTikTokProfile(accessToken, scopes);
   let latestContent = [];
   let videoError = null;
   try {
@@ -1293,7 +1324,7 @@ function metricsFromProviderData(slug, providerData = {}) {
   };
 }
 
-async function buildProviderProfile(slug, accessToken) {
+async function buildProviderProfile(slug, accessToken, options = {}) {
   if (slug === "youtube") {
     const profile = await fetchYouTubeProfile(accessToken);
     const [analyticsPreview, recentContent, topVideoAnalytics] = await Promise.all([
@@ -1311,7 +1342,7 @@ async function buildProviderProfile(slug, accessToken) {
   }
   if (slug === "instagram") return buildInstagramProviderProfile(accessToken);
   if (slug === "facebook") return buildFacebookProviderProfile(accessToken);
-  if (slug === "tiktok") return buildTikTokProviderProfile(accessToken);
+  if (slug === "tiktok") return buildTikTokProviderProfile(accessToken, options.scopes || []);
   if (slug === "twitch") return buildTwitchProviderProfile(accessToken);
   if (slug === "kick") return buildKickProviderProfile(accessToken);
   return { profile: null, analyticsPreview: null, latestContent: [] };
@@ -1443,7 +1474,7 @@ async function syncProviderMetrics(db, user, slug) {
   let providerData;
   try {
     const accessToken = await usableAccessToken(db, user, slug);
-    providerData = await buildProviderProfile(slug, accessToken);
+    providerData = await buildProviderProfile(slug, accessToken, { scopes: token.scopes || [] });
   } catch (error) {
     user.oauthTokens[slug] = {
       ...token,
@@ -2239,17 +2270,8 @@ async function handleApi(req, res, url, authContext = {}) {
     db.oauthStates[state] = { userId: session.user.id, provider: slug, createdAt: Date.now() };
     writeDb(db);
     const redirectUri = providerRedirectUri(slug);
-    const authUrl = new URL(provider.authUrl);
-    authUrl.searchParams.set("client_id", clientId);
-    authUrl.searchParams.set("redirect_uri", redirectUri);
-    authUrl.searchParams.set("response_type", "code");
-    authUrl.searchParams.set("scope", provider.scopes.join(provider.scopeSeparator || " "));
-    authUrl.searchParams.set("state", state);
-    Object.entries(provider.authParams || {}).forEach(([key, value]) => {
-      authUrl.searchParams.set(key, value);
-    });
-    if (slug === "tiktok") authUrl.searchParams.set("client_key", clientId);
-    sendJson(res, 200, { redirectUrl: authUrl.toString() });
+    const redirectUrl = buildOAuthAuthorizationUrl({ provider, slug, clientId, redirectUri, state });
+    sendJson(res, 200, { redirectUrl });
     return;
   }
 
@@ -2288,10 +2310,17 @@ async function handleApi(req, res, url, authContext = {}) {
     const slug = providerSlug(oauthCallback[1]);
     const state = url.searchParams.get("state");
     const code = url.searchParams.get("code");
+    const providerError = url.searchParams.get("error");
     const provider = providerConfig[slug];
     const stored = db.oauthStates[state];
-    if (!provider || !stored || !code) {
-      redirect(res, "/?oauth=failed");
+    const stateExpired = !stored?.createdAt || Date.now() - Number(stored.createdAt) > 10 * 60 * 1000;
+    if (!provider || !stored || stored.provider !== slug || stateExpired || providerError || !code) {
+      if (state && stored) {
+        delete db.oauthStates[state];
+        writeDb(db);
+      }
+      const reason = providerError ? "denied" : stored && stateExpired ? "expired" : "invalid_callback";
+      redirect(res, `/?oauth=failed&provider=${encodeURIComponent(slug || "platform")}&reason=${reason}`);
       return;
     }
     const user = db.users.find((item) => item.id === stored.userId);
@@ -2318,15 +2347,19 @@ async function handleApi(req, res, url, authContext = {}) {
       }
       const accessToken = tokenResponse.access_token;
       const refreshToken = tokenResponse.refresh_token;
+      if (!accessToken) throw new Error(`${provider.label} did not return an access token.`);
+      const grantedScopes = normalizeOAuthScopes(tokenResponse.scope, provider.scopes);
       const expiresAt = tokenResponse.expires_in ? Date.now() + Number(tokenResponse.expires_in) * 1000 : null;
-      const providerData = accessToken ? await buildProviderProfile(slug, accessToken) : { profile: null, analyticsPreview: null };
+      const providerData = await buildProviderProfile(slug, accessToken, { scopes: grantedScopes });
       user.connections = Array.from(new Set([...(user.connections || []), provider.label]));
       user.oauthTokens = user.oauthTokens || {};
       user.oauthTokens[slug] = {
         connectedAt: new Date().toISOString(),
         tokenStatus: "connected",
-        scopes: provider.scopes,
+        scopes: grantedScopes,
         expiresAt,
+        refreshExpiresAt: tokenResponse.refresh_expires_in ? Date.now() + Number(tokenResponse.refresh_expires_in) * 1000 : null,
+        providerUserId: tokenResponse.open_id || providerData.profile?.id || null,
         accessToken: encryptValue(accessToken),
         refreshToken: refreshToken ? encryptValue(refreshToken) : user.oauthTokens[slug]?.refreshToken || null,
         tokenType: tokenResponse.token_type || "Bearer",
@@ -2363,7 +2396,7 @@ async function handleApi(req, res, url, authContext = {}) {
       }
       delete db.oauthStates[state];
       writeDb(db);
-      redirect(res, `/?oauth=failed&provider=${encodeURIComponent(slug)}`);
+      redirect(res, `/?oauth=failed&provider=${encodeURIComponent(slug)}&reason=exchange`);
     }
     return;
   }
@@ -2473,4 +2506,10 @@ exports.handler = async (request, _context = {}, authContext = {}) => {
     await saveDbToBlob();
     return response;
   }
+};
+
+exports._test = {
+  buildOAuthAuthorizationUrl,
+  normalizeOAuthScopes,
+  tiktokProfileFields
 };

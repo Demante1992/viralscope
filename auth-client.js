@@ -5,6 +5,7 @@ import {
   login,
   logout,
   onAuthChange,
+  refreshSession as refreshIdentitySession,
   requestPasswordRecovery,
   signup,
   updateUser
@@ -21,6 +22,7 @@ export const identity = {
   login,
   logout,
   onAuthChange,
+  refreshSession: refreshIdentitySession,
   requestPasswordRecovery,
   signup,
   updateUser

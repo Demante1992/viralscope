@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "build": "esbuild auth-client.js --bundle --format=iife --global-name=CommandCueIdentity --outfile=assets/identity.js",
-    "check": "node --check app.js && node --check netlify/functions/_shared/api-core.cjs"
+    "check": "node --check app.js && node --check netlify/functions/_shared/api-core.cjs && node --test test/*.test.cjs"
   },
   "dependencies": {
     "@netlify/blobs": "^9.1.0",
